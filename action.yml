@@ -1,0 +1,149 @@
+name: 'phi-scan — HIPAA PHI/PII Scanner'
+description: 'Scan your codebase for PHI/PII violations. HIPAA-compliant. Blocks patient data before it reaches production.'
+author: 'joeyessak'
+
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  severity_threshold:
+    description: 'Minimum severity level to report: info, low, medium, high'
+    required: false
+    default: 'medium'
+
+  fail_on_violation:
+    description: 'Fail the workflow when PHI findings are detected above the severity threshold'
+    required: false
+    default: 'true'
+
+  output_format:
+    description: 'Scan report format: sarif, json, csv, junit, codequality, gitlab-sast'
+    required: false
+    default: 'sarif'
+
+  diff_ref:
+    description: >
+      Scan only files changed since this git ref (e.g. origin/main).
+      Recommended for PR workflows — dramatically reduces scan time.
+    required: false
+    default: ''
+
+  anthropic_api_key:
+    description: >
+      Anthropic API key for AI-powered confidence review.
+      When set, medium-confidence findings are re-scored by Claude to reduce
+      false positives. Requires phi-scan[ai] which is installed automatically.
+    required: false
+    default: ''
+
+  scan_path:
+    description: 'Directory or file to scan. Defaults to the repository root.'
+    required: false
+    default: '.'
+
+  version:
+    description: 'phi-scan version to install (e.g. 0.5.0). Defaults to latest stable.'
+    required: false
+    default: ''
+
+  post_comment:
+    description: 'Post scan findings as a comment on the pull request'
+    required: false
+    default: 'true'
+
+  upload_sarif:
+    description: >
+      Upload SARIF results to GitHub Code Scanning.
+      Findings appear as inline annotations on the PR diff.
+      Requires output_format: sarif and security-events: write permission.
+    required: false
+    default: 'true'
+
+  report_path:
+    description: 'Write the scan report to this file path'
+    required: false
+    default: 'phi-scan-results.sarif'
+
+  github_token:
+    description: 'GitHub token for PR comments and SARIF upload. Defaults to github.token.'
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  sarif_path:
+    description: 'Path to the generated SARIF report file'
+    value: ${{ steps.scan.outputs.sarif_path }}
+
+  scan_clean:
+    description: "'true' if no findings were detected above the severity threshold"
+    value: ${{ steps.scan.outputs.scan_clean }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+
+    - name: Install phi-scan
+      shell: bash
+      run: |
+        if [ -n "${{ inputs.anthropic_api_key }}" ]; then
+          PACKAGE="phi-scan[ai]"
+        else
+          PACKAGE="phi-scan"
+        fi
+
+        if [ -n "${{ inputs.version }}" ]; then
+          pip install "${PACKAGE}==${{ inputs.version }}"
+        else
+          pip install "${PACKAGE}"
+        fi
+
+    - name: Scan for PHI/PII
+      id: scan
+      shell: bash
+      env:
+        ANTHROPIC_API_KEY: ${{ inputs.anthropic_api_key }}
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+      run: |
+        REPORT_PATH="${{ inputs.report_path }}"
+
+        CMD="phi-scan scan '${{ inputs.scan_path }}'"
+        CMD="$CMD --output ${{ inputs.output_format }}"
+        CMD="$CMD --report-path '$REPORT_PATH'"
+        CMD="$CMD --severity-threshold ${{ inputs.severity_threshold }}"
+        CMD="$CMD --quiet"
+
+        if [ -n "${{ inputs.diff_ref }}" ]; then
+          CMD="$CMD --diff '${{ inputs.diff_ref }}'"
+        fi
+
+        if [ "${{ inputs.post_comment }}" = "true" ]; then
+          CMD="$CMD --post-comment"
+        fi
+
+        if [ "${{ inputs.upload_sarif }}" = "true" ] && [ "${{ inputs.output_format }}" = "sarif" ]; then
+          CMD="$CMD --upload-sarif"
+        fi
+
+        # Capture exit code without immediately failing the step
+        set +e
+        eval "$CMD"
+        SCAN_EXIT=$?
+        set -e
+
+        echo "sarif_path=$REPORT_PATH" >> "$GITHUB_OUTPUT"
+
+        if [ "$SCAN_EXIT" -eq 0 ]; then
+          echo "scan_clean=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "scan_clean=false" >> "$GITHUB_OUTPUT"
+        fi
+
+        # Apply fail_on_violation policy after outputs are set
+        if [ "${{ inputs.fail_on_violation }}" = "true" ]; then
+          exit $SCAN_EXIT
+        fi
